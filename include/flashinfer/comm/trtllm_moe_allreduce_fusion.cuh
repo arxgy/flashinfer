@@ -716,6 +716,48 @@ struct MoeFinalizeAllReduceFusionParams : public AllReduceFusionParams<T> {
   float routed_scaling_factor = 1.0f;
 };
 
+namespace details {
+
+__device__ __forceinline__ int ld_relaxed_gpu(int const* ptr) {
+  int val;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("ld.global.relaxed.gpu.s32 %0, [%1];" : "=r"(val) : "l"(ptr));
+#else
+  val = *reinterpret_cast<int const volatile*>(ptr);
+#endif
+  return val;
+}
+
+__device__ __forceinline__ void st_relaxed_gpu(int* ptr, int val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("st.global.relaxed.gpu.s32 [%1], %0;" ::"r"(val), "l"(ptr) : "memory");
+#else
+  *reinterpret_cast<int volatile*>(ptr) = val;
+#endif
+}
+
+__device__ __forceinline__ int ld_acquire_gpu(int const* ptr) {
+  int val;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("ld.global.acquire.gpu.s32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+#else
+  val = *reinterpret_cast<int const volatile*>(ptr);
+  __threadfence();
+#endif
+  return val;
+}
+
+__device__ __forceinline__ void red_release_gpu_add(int* ptr, int val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("red.global.release.gpu.add.s32 [%1], %0;" ::"r"(val), "l"(ptr) : "memory");
+#else
+  __threadfence();
+  atomicAdd(ptr, val);
+#endif
+}
+
+}  // namespace details
+
 template <int NRanks>
 struct LamportComm {
   __device__ __forceinline__ LamportComm(void** workspace, int rank) {
@@ -727,9 +769,17 @@ struct LamportComm {
     // which count bf16 / fp16 elements, so the unit is fixed at 2 bytes; readers round it up to
     // whole 16-byte stores.
     clear_ptr = &reinterpret_cast<int*>(workspace[NRanks * 3])[4];
-    flag_value = *flag_ptr;
+    __shared__ int s_flag_value;
+    __shared__ int s_clear_size;
+    if (threadIdx.x == 0) {
+      s_flag_value = details::ld_relaxed_gpu(flag_ptr);
+      s_clear_size = details::ld_relaxed_gpu(clear_ptr);
+      details::red_release_gpu_add(counter_ptr, 1);
+    }
+    __syncthreads();
+    flag_value = s_flag_value;
     int comm_size = reinterpret_cast<int*>(workspace[NRanks * 3])[3];
-    clear_size = *clear_ptr;
+    clear_size = s_clear_size;
     int data_offset = flag_value % 3;
     int clear_offset = (flag_value + 2) % 3;
     for (int r = 0; r < NRanks; ++r) {
@@ -738,19 +788,15 @@ struct LamportComm {
     }
     clear_buf = reinterpret_cast<uint8_t*>(workspace[2 * NRanks + rank]) +
                 static_cast<int64_t>(clear_offset) * comm_size;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      atomicAdd(counter_ptr, 1);
-    }
   }
 
   __device__ __forceinline__ void update(int new_clear_size) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-      while (*reinterpret_cast<int volatile*>(counter_ptr) != gridDim.x) {
+      while (details::ld_acquire_gpu(counter_ptr) != static_cast<int>(gridDim.x)) {
       }
-      *flag_ptr = (flag_value + 1) % 3;
-      *clear_ptr = new_clear_size;
-      *counter_ptr = 0;
+      details::st_relaxed_gpu(flag_ptr, (flag_value + 1) % 3);
+      details::st_relaxed_gpu(clear_ptr, new_clear_size);
+      details::st_relaxed_gpu(counter_ptr, 0);
     }
   }
 
